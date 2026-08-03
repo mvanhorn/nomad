@@ -165,6 +165,74 @@ func TestBlockedEvals_GetDuplicates(t *testing.T) {
 	must.MapLen(t, 1, stats.BlockedResources.ByJob)
 }
 
+func TestBlockedEvals_GetDuplicates_Escaped(t *testing.T) {
+	ci.Parallel(t)
+	blocked, _ := testBlockedEvals(t)
+
+	older := mock.BlockedEval()
+	older.CreateIndex = 100
+	older.EscapedComputedClass = true
+	older.QuotaLimitReached = "quota"
+
+	newer := mock.BlockedEval()
+	newer.JobID = older.JobID
+	newer.CreateIndex = 101
+	newer.EscapedComputedClass = true
+	newer.QuotaLimitReached = "quota"
+	newer.FailedTGAllocs["cache"].ResourcesExhausted["redis"].CPU = 200
+	newer.FailedTGAllocs["cache"].ResourcesExhausted["redis"].MemoryMB = 2048
+
+	<-blocked.Block(older)
+	<-blocked.Block(newer)
+
+	duplicates := blocked.GetDuplicates(0)
+	must.SliceLen(t, 1, duplicates)
+	must.Eq(t, older, duplicates[0])
+	must.MapEmpty(t, blocked.captured)
+	must.MapLen(t, 1, blocked.escaped)
+	_, ok := blocked.escaped[older.ID]
+	must.False(t, ok)
+	_, ok = blocked.escaped[newer.ID]
+	must.True(t, ok)
+	must.Eq(t, newer.ID, blocked.jobs[structs.NewNamespacedID(newer.JobID, newer.Namespace)])
+
+	stats := blocked.Stats()
+	must.Eq(t, 1, stats.TotalBlocked)
+	must.Eq(t, 1, stats.TotalEscaped)
+	must.Eq(t, 1, stats.TotalQuotaLimit)
+	must.MapLen(t, 1, stats.BlockedResources.ByJob)
+	resources := stats.BlockedResources.ByJob[structs.NewNamespacedID(newer.JobID, newer.Namespace)]
+	must.Eq(t, 200, resources.CPU)
+	must.Eq(t, 2048, resources.MemoryMB)
+
+	oldest := mock.BlockedEval()
+	oldest.JobID = newer.JobID
+	oldest.CreateIndex = 99
+	oldest.EscapedComputedClass = true
+	oldest.QuotaLimitReached = "quota"
+	<-blocked.Block(oldest)
+
+	duplicates = blocked.GetDuplicates(0)
+	must.SliceLen(t, 1, duplicates)
+	must.Eq(t, oldest, duplicates[0])
+	must.MapEmpty(t, blocked.captured)
+	must.MapLen(t, 1, blocked.escaped)
+	_, ok = blocked.escaped[oldest.ID]
+	must.False(t, ok)
+	_, ok = blocked.escaped[newer.ID]
+	must.True(t, ok)
+	must.Eq(t, newer.ID, blocked.jobs[structs.NewNamespacedID(newer.JobID, newer.Namespace)])
+
+	stats = blocked.Stats()
+	must.Eq(t, 1, stats.TotalBlocked)
+	must.Eq(t, 1, stats.TotalEscaped)
+	must.Eq(t, 1, stats.TotalQuotaLimit)
+	must.MapLen(t, 1, stats.BlockedResources.ByJob)
+	resources = stats.BlockedResources.ByJob[structs.NewNamespacedID(newer.JobID, newer.Namespace)]
+	must.Eq(t, 200, resources.CPU)
+	must.Eq(t, 2048, resources.MemoryMB)
+}
+
 func TestBlockedEvals_UnblockEscaped(t *testing.T) {
 	ci.Parallel(t)
 
@@ -637,6 +705,7 @@ func TestBlockedEvals_UnblockNode(t *testing.T) {
 	e.Type = structs.JobTypeSystem
 	e.NodeID = "foo"
 	e.SnapshotIndex = 999
+	e.ClassEligibility = map[string]bool{"v1:123": true}
 	<-blocked.Block(e)
 
 	// Verify block did track
@@ -644,14 +713,26 @@ func TestBlockedEvals_UnblockNode(t *testing.T) {
 	must.Eq(t, 1, stats.TotalBlocked)
 	must.MapLen(t, 1, stats.BlockedResources.ByJob)
 
-	<-blocked.UnblockNode("foo")
+	<-blocked.Unblock("v1:123", 1000)
 	requireBlockedEvalsEnqueued(t, blocked, broker, 1)
 
 	blocked.pruneStats(time.Now().UTC())
 	stats = blocked.Stats()
+	must.MapEmpty(t, blocked.system.evals)
+	must.MapEmpty(t, blocked.system.byJob)
 	must.MapEmpty(t, blocked.system.byNode)
+	must.MapEmpty(t, blocked.captured)
+	must.MapEmpty(t, blocked.jobs)
+	must.Eq(t, 0, stats.TotalBlocked)
+	must.Eq(t, 0, stats.TotalEscaped)
+	must.Eq(t, 0, stats.TotalQuotaLimit)
+	must.MapLen(t, 0, stats.BlockedResources.ByJob)
+
+	<-blocked.UnblockNode("foo")
+	stats = blocked.Stats()
 	must.Eq(t, 0, stats.TotalBlocked)
 	must.MapLen(t, 0, stats.BlockedResources.ByJob)
+	must.Eq(t, 1, broker.Stats().TotalReady)
 }
 
 func TestBlockedEvals_UnblockNonNodeResource(t *testing.T) {
@@ -697,16 +778,17 @@ func TestBlockedEvals_SystemUntrack(t *testing.T) {
 	blocked, _ := testBlockedEvals(t)
 
 	// Create a blocked evals and add it to the blocked tracker.
-	e := mock.Eval()
+	e := mock.BlockedEval()
 	e.Type = structs.JobTypeSystem
 	e.NodeID = "foo"
+	e.QuotaLimitReached = "quota"
 	<-blocked.Block(e)
 
 	// Verify block did track
 	stats := blocked.Stats()
 	must.Eq(t, 1, stats.TotalBlocked)
 	must.Eq(t, 0, stats.TotalEscaped)
-	must.Eq(t, 0, stats.TotalQuotaLimit)
+	must.Eq(t, 1, stats.TotalQuotaLimit)
 	must.MapLen(t, 1, stats.BlockedResources.ByJob)
 
 	// Untrack and verify
@@ -714,6 +796,11 @@ func TestBlockedEvals_SystemUntrack(t *testing.T) {
 	blocked.pruneStats(time.Now().UTC())
 
 	stats = blocked.Stats()
+	must.MapEmpty(t, blocked.system.evals)
+	must.MapEmpty(t, blocked.system.byJob)
+	must.MapEmpty(t, blocked.system.byNode)
+	must.MapEmpty(t, blocked.captured)
+	must.MapEmpty(t, blocked.jobs)
 	must.Eq(t, 0, stats.TotalBlocked)
 	must.Eq(t, 0, stats.TotalEscaped)
 	must.Eq(t, 0, stats.TotalQuotaLimit)

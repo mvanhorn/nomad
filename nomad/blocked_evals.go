@@ -323,7 +323,7 @@ func (b *BlockedEvals) processBlockJobDuplicate(eval *structs.Evaluation) (newCa
 
 		if latestEvalIndex(existingW.eval) <= latestEvalIndex(eval) {
 			delete(b.escaped, existingID)
-			b.stats.decrementEscaped()
+			b.stats.Unblock(existingW.eval, true)
 			dup = existingW.eval
 		} else {
 			dup = eval
@@ -455,9 +455,15 @@ func (b *BlockedEvals) untrackImpl(nsID structs.NamespacedID) {
 	defer b.l.Unlock()
 
 	if evals, ok := b.system.JobEvals(nsID); ok {
+		delete(b.jobs, nsID)
 		for _, e := range evals {
 			b.system.Remove(e)
-			b.stats.Unblock(e, false)
+			delete(b.captured, e.ID)
+			delete(b.escaped, e.ID)
+		}
+		delete(b.system.byJob, nsID)
+		for _, e := range evals {
+			b.stats.Unblock(e, e.EscapedComputedClass)
 		}
 		return
 	}
@@ -738,7 +744,14 @@ func (b *BlockedEvals) unblock(computedClass, quota, nodeID string, resources []
 		// is eligible based on the computed node class, or never seen the
 		// computed node class.
 		unblocked[wrapped.eval] = wrapped.token
-		delete(b.jobs, structs.NewNamespacedID(wrapped.eval.JobID, wrapped.eval.Namespace))
+		nsID := structs.NewNamespacedID(wrapped.eval.JobID, wrapped.eval.Namespace)
+		delete(b.jobs, nsID)
+		if wrapped.eval.Type == structs.JobTypeSystem {
+			b.system.Remove(wrapped.eval)
+			if len(b.system.byJob[nsID]) == 0 {
+				delete(b.system.byJob, nsID)
+			}
+		}
 		delete(b.captured, id)
 	}
 
@@ -747,6 +760,16 @@ SKIP_TO_NODE:
 		evals, _ := b.system.NodeEvals(nodeID)
 		for eval, token := range evals {
 			b.system.Remove(eval)
+			delete(b.captured, eval.ID)
+			delete(b.escaped, eval.ID)
+
+			nsID := structs.NewNamespacedID(eval.JobID, eval.Namespace)
+			if b.jobs[nsID] == eval.ID {
+				delete(b.jobs, nsID)
+			}
+			if len(b.system.byJob[nsID]) == 0 {
+				delete(b.system.byJob, nsID)
+			}
 			unblocked[eval] = token
 		}
 	}
